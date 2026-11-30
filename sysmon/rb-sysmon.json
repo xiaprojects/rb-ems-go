@@ -14,6 +14,24 @@
       "value_type": "int"
     },
     {
+      "name": "freq_capped_now",
+      "dev": "echo $(( ($(vcgencmd get_throttled | cut -d= -f2) >> 1) & 0x1 ))",
+      "kind": "executable",
+      "value_type": "int"
+    },
+    {
+      "name": "throttled_now",
+      "dev": "echo $(( ($(vcgencmd get_throttled | cut -d= -f2) >> 2) & 0x1 ))",
+      "kind": "executable",
+      "value_type": "int"
+    },
+    {
+      "name": "soft_temp_limit_now",
+      "dev": "echo $(( ($(vcgencmd get_throttled | cut -d= -f2) >> 3) & 0x1 ))",
+      "kind": "executable",
+      "value_type": "int"
+    },
+    {
       "name": "undervoltage_events",
       "dev": "set -o pipefail; journalctl -k -b 0 -q --no-pager | { grep -c 'Undervoltage detected' || true; }",
       "kind": "executable",

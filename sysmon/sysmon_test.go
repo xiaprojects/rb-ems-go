@@ -33,7 +33,8 @@ package main
 /*
 Tests for rb-sysmon. Commands are run with bash like on the Pi, but only harmless
 echo/exit commands are used: the shipped config is validated, never executed
-(it needs vcgencmd and other Pi only tools).
+(it needs vcgencmd and other Pi only tools), except the get_throttled sensors, which run
+against a fake vcgencmd put first on PATH.
 */
 
 import (
@@ -240,5 +241,87 @@ func TestShippedConfig(t *testing.T) {
 	}
 	if _, err := loadConfig("does-not-exist.json"); err == nil {
 		t.Error("loadConfig accepted a missing file")
+	}
+}
+
+// fakeVcgencmd puts first on PATH a vcgencmd script that runs body, so shipped commands
+// that read `vcgencmd get_throttled` can run off the Pi
+func fakeVcgencmd(t *testing.T, body string) {
+	t.Helper()
+	dir := t.TempDir()
+	script := "#!/bin/sh\n" + body + "\n"
+	if err := os.WriteFile(filepath.Join(dir, "vcgencmd"), []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+}
+
+// shippedSensor returns the sensor called name from rb-sysmon.json
+func shippedSensor(t *testing.T, name string) Sensor {
+	t.Helper()
+	cfg, err := loadConfig("rb-sysmon.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, s := range cfg.Sensors {
+		if s.Name == name {
+			return s
+		}
+	}
+	t.Fatalf("sensor %q not in rb-sysmon.json", name)
+	return Sensor{}
+}
+
+var throttlingSensors = []string{"freq_capped_now", "throttled_now", "soft_temp_limit_now"}
+
+// #20 AC1
+func TestThrottlingSensorsDecodeBits(t *testing.T) {
+	cases := []struct {
+		raw  string
+		want [3]int64 // freq_capped_now, throttled_now, soft_temp_limit_now
+	}{
+		{"0x0", [3]int64{0, 0, 0}},
+		{"0x2", [3]int64{1, 0, 0}},
+		{"0x4", [3]int64{0, 1, 0}},
+		{"0x8", [3]int64{0, 0, 1}},
+		{"0xe", [3]int64{1, 1, 1}},
+		{"0x50005", [3]int64{0, 1, 0}}, // under-voltage + throttled, now and occurred
+		{"0xf0001", [3]int64{0, 0, 0}}, // only under-voltage now and "occurred" bits
+		{"0x8000e", [3]int64{1, 1, 1}},
+	}
+	for _, c := range cases {
+		fakeVcgencmd(t, "echo throttled="+c.raw)
+		for i, name := range throttlingSensors {
+			v, changed, err := processSensor(shippedSensor(t, name), &SensorState{})
+			if err != nil || !changed || v != c.want[i] {
+				t.Errorf("%s with throttled=%s = %v %v %v, want %d", name, c.raw, v, changed, err, c.want[i])
+			}
+		}
+	}
+}
+
+// #20 AC2
+func TestThrottlingSensorsFailWithoutVcgencmd(t *testing.T) {
+	fakeVcgencmd(t, "echo 'VCHI initialization failed' >&2; exit 1")
+	for _, name := range throttlingSensors {
+		st := &SensorState{}
+		if v, changed, err := processSensor(shippedSensor(t, name), st); err == nil || changed || st.Valid {
+			t.Errorf("%s with failing vcgencmd = %v %v %v, want an error", name, v, changed, err)
+		}
+	}
+
+	// the other sensors are still read and posted
+	rec := &sysmonRecorder{}
+	srv := httptest.NewServer(rec)
+	defer srv.Close()
+	cfg := &Config{URL: srv.URL, Sensors: []Sensor{
+		shippedSensor(t, "throttled_now"),
+		{Name: "cpu", Dev: "echo 42", Kind: "executable", ValueType: "int"},
+	}}
+	if err := executeSensors(cfg, initSensorStates(cfg.Sensors), ""); err != nil {
+		t.Fatal(err)
+	}
+	if len(rec.posts) != 1 || rec.posts[0]["cpu"] != float64(42) || len(rec.posts[0]) != 1 {
+		t.Errorf("posts = %v, want one post with only cpu=42", rec.posts)
 	}
 }

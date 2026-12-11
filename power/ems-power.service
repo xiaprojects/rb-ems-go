@@ -1,0 +1,16 @@
+[Unit]
+Description=EMS alternator power monitor (INA237/INA238/INA228)
+After=network.target bluetooth.target
+
+[Service]
+ExecStart=/opt/stratux/bin/ems-power  /opt/stratux/www/settings/ems-power.json
+User=pi
+KillMode=process
+Restart=always
+RestartSec=5
+StandardOutput=syslog
+StandardError=syslog
+
+[Install]
+WantedBy=multi-user.target
+

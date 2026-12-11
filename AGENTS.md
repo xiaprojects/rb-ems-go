@@ -19,6 +19,14 @@ monitor reports Raspberry Pi health.
 > ⚠️ **Safety-critical avionics.** Be conservative. Do not change sensor decoding math,
 > scaling factors, or SPI/I2C/GPIO framing without explicit confirmation from the user.
 
+## Development process
+
+Every change follows [docs/development-process.md](docs/development-process.md)
+(certification roadmap): issue first, then one commit per step (architecture,
+implementation, tests) referring to `#N`, each passing `make ci` on its own, tests tagged
+`// #N ACn`, hardware check and release recorded on the issue. Claude Code users: the
+project skill `.claude/skills/ems-change/` is the step-by-step checklist.
+
 ## Repository layout
 
 This is a **multi-module monorepo**: each subdirectory is its own `main` package with
@@ -122,9 +130,34 @@ When you edit `alert.go` or `alert_test.go`, copy the file to all four modules.
 - **Hardware-only execution.** `periph.io` (SPI/I2C) and `go-gpiocdev` (GPIO) only
   function on the Pi. On a dev machine you can build, vet and run the unit tests, but you
   **cannot run** the daemons or test against real sensors.
-- **Preserve license headers.** Code is **AGPL-3.0**, © XIAPROJECTS SRL, with dual
-  commercial licensing offered. Keep the existing header block on source files.
+- **Preserve license headers.** See [Licensing](#licensing-rb-avionics-dual-licence) below.
 - Some code comments are in **Italian** — that is expected, not a bug.
+
+## Licensing (RB-Avionics dual licence)
+
+RB-Avionics is open source and open design. XIAPROJECTS SRL licenses this repository two ways
+(authoritative wording: the License section of [README.md](README.md)):
+
+1. **Community edition: `AGPL-3.0-only`** ([LICENSE](LICENSE)). Free for all builders and
+   personal use. Anyone who distributes it, or a modified version, or lets others use a
+   modified version over a network, must offer the complete source under the same licence.
+2. **Commercial licence** from XIAPROJECTS SRL, for products and services that cannot meet the
+   AGPL terms (closed-source devices, firmware, services). Requests go through
+   www.rbavionics.com or the Discord community.
+
+What this means when you change the code:
+
+- **Headers.** Every source file keeps the existing block: AGPL v3 notice, © XIAPROJECTS SRL,
+  the RB-01..07 product list and the "Community edition / Dual licensing / Discord" lines.
+  New files copy it from a sibling file. Don't change the licence text, the SPDX identity
+  (`AGPL-3.0-only`) or the copyright holder.
+- **XIAPROJECTS SRL must be able to relicense all of it.** The commercial licence only works if
+  every line is the company's or under a permissive licence. Don't paste third-party code
+  under GPL/LGPL/AGPL or another copyleft licence, and check a new Go dependency's licence
+  first (MIT, BSD, Apache-2.0 and ISC are fine). Ask the maintainer about anything else.
+- **Outside contributions** (PRs from people outside XIAPROJECTS SRL) affect relicensing: flag
+  them to the maintainer and don't merge them on your own.
+- Licensing is the maintainer's call: don't change README/LICENSE wording without asking.
 
 ## Probe failure alerts (RB-01 `POST /alert`)
 

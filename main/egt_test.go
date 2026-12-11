@@ -56,6 +56,7 @@ func max31855Frame(tc14 uint32, internal12 uint32, faultBits uint32) uint32 {
 	return (tc14&0x3FFF)<<18 | (internal12&0xFFF)<<4 | faultBits
 }
 
+// #21 AC3
 func TestDecodeMAX31855Datasheet(t *testing.T) {
 	cases := []struct {
 		name       string
@@ -181,6 +182,7 @@ func newFakeBus(respond func(w, r []byte) error) (*SpiBus, *fakeSpiConn) {
 	return &SpiBus{conn: c}, c
 }
 
+// #21 AC3
 func TestReadMAX31855(t *testing.T) {
 	frame := func(raw uint32) func(w, r []byte) error {
 		return func(w, r []byte) error {
@@ -208,6 +210,131 @@ func TestReadMAX31855(t *testing.T) {
 	b, _ = newFakeBus(func(w, r []byte) error { return errors.New("bus error") })
 	if tc, err := readMAX31855(b, false, nil); err == nil || tc != -500 {
 		t.Errorf("bus error: got %v, %v; want -500 and an error", tc, err)
+	}
+}
+
+func max31855FrameFunc(raw uint32) func(w, r []byte) error {
+	return func(w, r []byte) error {
+		r[0], r[1], r[2], r[3] = byte(raw>>24), byte(raw>>16), byte(raw>>8), byte(raw)
+		return nil
+	}
+}
+
+// The cold junction is valid whenever the chip answers, thermocouple faults included
+// #21 AC4
+func TestReadMAX31855CJ(t *testing.T) {
+	cases := []struct {
+		name    string
+		raw     uint32
+		wantTC  float64
+		wantCJ  float64
+		wantOK  bool
+		wantErr bool
+	}{
+		// MAX31855 Table 2/3: tc 0x0193 = +100.75 °C, internal 0x190 = +25.0000 °C
+		{"good frame", max31855Frame(0x0193, 0x190, 0), 100.75, 25.0, true, false},
+		// internal 0xEC0 = -20.0000 °C (Table 3)
+		{"cold box", max31855Frame(0x0193, 0xEC0, 0), 100.75, -20.0, true, false},
+		{"open circuit", max31855Frame(0, 0x190, 0x00010001), -500, 25.0, true, true},
+		{"short to GND", max31855Frame(0, 0x649, 0x00010002), -500, 100.5625, true, true},
+		{"short to VCC", max31855Frame(0, 0x190, 0x00010004), -500, 25.0, true, true},
+		{"all zero (chip missing)", 0x00000000, -500, 0, false, true},
+		{"all ones (bus floating)", 0xFFFFFFFF, -500, 0, false, true},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			b, _ := newFakeBus(max31855FrameFunc(c.raw))
+			tc, cj, ok, err := readMAX31855CJ(b, false, nil)
+			if tc != c.wantTC || ok != c.wantOK || (err != nil) != c.wantErr || (ok && cj != c.wantCJ) {
+				t.Errorf("got tc=%v cj=%v ok=%v err=%v; want tc=%v cj=%v ok=%v err=%v",
+					tc, cj, ok, err, c.wantTC, c.wantCJ, c.wantOK, c.wantErr)
+			}
+		})
+	}
+	b, _ := newFakeBus(func(w, r []byte) error { return errors.New("bus error") })
+	if tc, _, ok, err := readMAX31855CJ(b, false, nil); err == nil || ok || tc != -500 {
+		t.Errorf("bus error: got tc=%v ok=%v err=%v; want -500, false and an error", tc, ok, err)
+	}
+}
+
+// NIST Monograph 175, type K reference table (ITS-90), EMF in mV at 0 °C reference
+var nistKTable = []struct{ t, emf float64 }{
+	{-200, -5.891}, {-100, -3.554}, {-20, -0.778}, {0, 0}, {25, 1.000}, {60, 2.436},
+	{100, 4.096}, {200, 8.138}, {300, 12.209}, {400, 16.397}, {500, 20.644},
+	{600, 24.905}, {700, 29.129}, {800, 33.275}, {900, 37.326}, {1000, 41.276},
+	{1200, 48.838}, {1370, 54.819},
+}
+
+func nistKTableEmf(t *testing.T, temp float64) float64 {
+	for _, r := range nistKTable {
+		if r.t == temp {
+			return r.emf
+		}
+	}
+	t.Fatalf("no NIST table row for %v °C", temp)
+	return 0
+}
+
+// The chip reading the MAX31855 would give for a hot junction at hot and its die
+// at cj: T_chip = T_cj + V_tc / 41.276 µV/°C (datasheet Table 1, K type)
+func max31855KChipReading(t *testing.T, hot, cj float64) float64 {
+	return cj + (nistKTableEmf(t, hot)-nistKTableEmf(t, cj))/0.041276
+}
+
+// #21 AC1
+func TestLinearizeMAX31855KNIST(t *testing.T) {
+	for _, cj := range []float64{-20, 0, 25, 60} {
+		for _, r := range nistKTable {
+			chip := max31855KChipReading(t, r.t, cj)
+			got, err := linearizeMAX31855K(chip, cj)
+			if err != nil {
+				t.Errorf("hot %v °C, cj %v °C: %v", r.t, cj, err)
+				continue
+			}
+			if math.Abs(got-r.t) > 0.1 {
+				t.Errorf("hot %v °C, cj %v °C: chip %.2f -> %.3f, want %v ±0.1", r.t, cj, chip, got, r.t)
+			}
+		}
+	}
+	// The correction is real: at 800 °C with the box at 25 °C the chip reads ~806.9 °C
+	if chip := max31855KChipReading(t, 800, 25); chip < 806 || chip > 808 {
+		t.Errorf("chip reading at 800 °C = %.2f, want ~806.9 (linear approximation error)", chip)
+	}
+}
+
+// End to end through the SPI frame, chip quantization included
+// #21 AC1
+func TestLinearizeMAX31855KFrame(t *testing.T) {
+	// 806.75 °C = 3227 counts = 0x0C9B (0.25 °C/LSB), internal 0x190 = 25.0000 °C (Table 2/3)
+	b, _ := newFakeBus(max31855FrameFunc(max31855Frame(0x0C9B, 0x190, 0)))
+	tc, cj, ok, err := readMAX31855CJ(b, false, nil)
+	if err != nil || !ok {
+		t.Fatalf("read: %v %v", ok, err)
+	}
+	got, err := linearizeMAX31855K(tc, cj)
+	if err != nil || math.Abs(got-800) > 0.25 {
+		t.Errorf("got %.3f, %v; want 800 ±0.25", got, err)
+	}
+}
+
+// #21 AC2
+func TestLinearizeMAX31855KOutOfRange(t *testing.T) {
+	for name, c := range map[string]struct{ chip, cj float64 }{
+		"above 54.886 mV":   {1400, 25},
+		"chip full scale":   {1600, 25}, // MAX31855 Table 2 maximum
+		"below -5.891 mV":   {-260, 25},
+		"chip lowest scale": {-270, 0},
+	} {
+		got, err := linearizeMAX31855K(c.chip, c.cj)
+		if err == nil || got != -500 {
+			t.Errorf("%s: got %v, %v; want -500 and an error", name, got, err)
+		}
+	}
+	// The range edges are accepted (1370 °C: the exact 54.886 mV edge depends on float rounding)
+	for _, hot := range []float64{-200, 1370} {
+		if _, err := linearizeMAX31855K(max31855KChipReading(t, hot, 0), 0); err != nil {
+			t.Errorf("edge %v °C rejected: %v", hot, err)
+		}
 	}
 }
 

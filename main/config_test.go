@@ -40,6 +40,7 @@ import (
 )
 
 // The shipped ems-chtegt.json shall only use values the driver accepts
+// #21 AC6
 func TestShippedConfig(t *testing.T) {
 	var cfg struct {
 		Url                string `json:"url"`
@@ -76,7 +77,7 @@ func TestShippedConfig(t *testing.T) {
 	if cfg.AlertAfterFailures < 0 || cfg.Speed < 0 {
 		t.Errorf("alertAfterFailures=%d busSpeed=%d", cfg.AlertAfterFailures, cfg.Speed)
 	}
-	kinds := map[string]bool{"MAX31855": true, "MAX31856": true, "MAX31856K": true,
+	kinds := map[string]bool{"MAX31855": true, "MAX31855K-NIST": true, "MAX31856": true, "MAX31856K": true,
 		"MAX31856J": true, "MAX31856T": true, "MAX31865": true}
 	names := map[string]bool{}
 	csPins := map[string]string{}
@@ -85,6 +86,9 @@ func TestShippedConfig(t *testing.T) {
 			t.Errorf("sensor name %q empty or duplicated", s.Name)
 		}
 		names[s.Name] = true
+		if strings.HasPrefix(s.Kind, "MAX31855") {
+			names[s.Name+"_cj"] = true // cold-junction payload key (#21 AC4)
+		}
 		if !kinds[s.Kind] {
 			t.Errorf("%s: unsupported kind %q", s.Name, s.Kind)
 		}

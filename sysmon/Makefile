@@ -13,7 +13,7 @@ install: rb-sysmon
 	# binaries
 	cp -f rb-sysmon $(STRATUX_HOME)/bin/
 	chmod 755 $(STRATUX_HOME)/bin/rb-sysmon
-	cp -f rb-sysmon.json $(STRATUX_HOME)/www/settings
+	test -f $(STRATUX_HOME)/www/settings/rb-sysmon.json || cp -f rb-sysmon.json $(STRATUX_HOME)/www/settings
 	cp rb-sysmon.service /lib/systemd/system
 	systemctl daemon-reload
 	systemctl enable rb-sysmon.service

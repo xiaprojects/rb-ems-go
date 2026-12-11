@@ -8,7 +8,6 @@ User=pi
 KillMode=process
 Restart=always
 RestartSec=5
-Nice=-10
 StandardOutput=syslog
 StandardError=syslog
 

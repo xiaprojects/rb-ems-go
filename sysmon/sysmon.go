@@ -187,13 +187,12 @@ func executeSensors(config *Config, states SensorStates, stateFile string) error
 		if err != nil {
 			fmt.Printf("Sensor %s failed: %v\n", sensor.Name, err)
 			continue // Skip failed sensors
-		} else {
-			fmt.Printf("Sensor %s %.2f\n", sensor.Name, value)
 		}
 
 		if !changed {
 			continue // Skip unchanged sensors
 		}
+		fmt.Printf("Sensor %s %v\n", sensor.Name, value)
 
 		mu.Lock()
 		sensorData[sensor.Name] = value

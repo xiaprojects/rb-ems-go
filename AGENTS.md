@@ -142,7 +142,13 @@ Per-component supported `kind` values and key config fields.
 **`main/` (SPI temperatures)** — fields: `name`, `dev` (e.g. `/dev/spidev0.0`), `kind`,
 `gpio` (>0 = manual chip-select on `GPIO{n}`, 0 = kernel CS), `spiMode` (0–3),
 `r0`, `r0Offset`; top-level `busSpeed` (Hz). Supported `kind`:
-- `MAX31855` — K-type thermocouple
+- `MAX31855` — K-type thermocouple, chip's linear conversion (41.276 µV/°C) as read
+- `MAX31855K-NIST` — K-type MAX31855 linearized with the NIST ITS-90 K polynomials using
+  the chip's cold-junction temperature (#21); EMF outside −5.891…54.886 mV is a read
+  failure. Use `r0: 1` unless a calibration says otherwise.
+- Every `MAX31855*` sensor also sends its cold-junction (die) temperature as payload key
+  `<name>_cj` (°C, unscaled) whenever the chip answers, even during a thermocouple fault;
+  it never drives the probe failure alert.
 - `MAX31856` / `MAX31856K` — K-type · `MAX31856J` — J-type · `MAX31856T` — T-type
 - `MAX31865` — RTD (PT100)
 

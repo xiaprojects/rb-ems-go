@@ -2,12 +2,12 @@ export STRATUX_HOME := /opt/stratux
 
 # Multi-module monorepo: main/ builds from the root go.mod, the others from their own.
 #   dir:binary
-COMPONENTS := main:ems-chtegt adc:ems-adc gpio:ems-gpio rpm:ems-rpm sysmon:rb-sysmon
+COMPONENTS := main:ems-chtegt adc:ems-adc gpio:ems-gpio power:ems-power rpm:ems-rpm sysmon:rb-sysmon
 # Modules holding their own go.mod (the root module covers main/)
-MODULES    := . adc gpio rpm sysmon
+MODULES    := . adc gpio power rpm sysmon
 # alert.go / alert_test.go are duplicated on purpose and must stay identical
 DUP_FILES  := alert.go alert_test.go
-DUP_DIRS   := main adc gpio
+DUP_DIRS   := main adc gpio power
 
 GO       ?= go
 DIST     ?= dist
@@ -57,8 +57,8 @@ package: build-arm64
 	mkdir -p $$stage/bin $$stage/systemd $$stage/settings; \
 	cp $(DIST)/linux-arm64/* $$stage/bin/; \
 	cp debian/ems-chtegt.service adc/ems-adc.service gpio/ems-gpio.service \
-	   rpm/ems-rpm.service sysmon/rb-sysmon.service $$stage/systemd/; \
-	cp ems-chtegt.json adc/ems-adc.json gpio/ems-gpio.json rpm/ems-rpm.json \
+	   power/ems-power.service rpm/ems-rpm.service sysmon/rb-sysmon.service $$stage/systemd/; \
+	cp ems-chtegt.json adc/ems-adc.json gpio/ems-gpio.json power/ems-power.json rpm/ems-rpm.json \
 	   sysmon/rb-sysmon.json $$stage/settings/; \
 	cp ota/ems.version $$stage/; \
 	tar -C $(DIST)/pkg -czf $(DIST)/rb-ems-$(VERSION)-linux-arm64.tgz rb-ems-$(VERSION); \

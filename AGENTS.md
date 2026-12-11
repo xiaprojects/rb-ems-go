@@ -12,7 +12,8 @@ engine and aircraft sensors over **SPI / I2C / GPIO** and push the readings as J
 the **RB-01** display unit through a REST endpoint (default `/setEMS`).
 
 Functions covered: engine RPM, temperatures (EGT/CHT/OAT), discrete GPIO state, and
-analog (ADC) channels such as oil pressure/temperature and battery voltage. A system
+analog (ADC) channels such as oil pressure/temperature and battery voltage, and the
+alternator current/voltage/power from a TI INA237/INA238/INA228 power monitor. A system
 monitor reports Raspberry Pi health.
 
 > ⚠️ **Safety-critical avionics.** Be conservative. Do not change sensor decoding math,
@@ -30,6 +31,7 @@ its **own `go.mod`**, and all of them declare the *same* module path
 | `rpm/` | `ems-rpm` | GPIO pulse counting (`go-gpiocdev`, rising-edge IRQ + EMA smoothing) | `rpm/rpm.go` `main()` | Engine RPM |
 | `adc/` | `ems-adc` | I2C ADS1115 ADC | `adc/main.go` → `ems_adc_sample_i2c()` in `adc/adc.go` | Oil pressure/temperature, battery voltage |
 | `gpio/` | `ems-gpio` | Discrete GPIO read (`go-gpiocdev`) | `gpio/main.go` → `ems_gpio()` in `gpio/gpio.go` | Gear position switches |
+| `power/` | `ems-power` | I2C TI INA237 / INA238 / INA228 power monitor | `power/main.go` → `ems_power()` in `power/power.go` | Alternator current, voltage, power, energy, charge |
 | `sysmon/` | `rb-sysmon` | Shell commands (`kind:"executable"`) | `sysmon/sysmon.go` `main()` | Pi health: CPU/GPU temp, PMIC voltages, network, RAM |
 
 ## Architecture & shared pattern
@@ -74,6 +76,7 @@ unit (runs as user `pi`, `Restart=always`, logs to syslog):
 cd rpm    && go build      # ems-rpm    (+ rpm/ems-rpm.service)
 cd adc    && go build      # ems-adc    (+ adc/ems-adc.service)
 cd gpio   && go build      # ems-gpio   (+ gpio/ems-gpio.service)
+cd power  && go build      # ems-power  (+ power/ems-power.service)
 cd sysmon && go build      # rb-sysmon  (+ sysmon/rb-sysmon.service)
 ```
 
@@ -84,6 +87,7 @@ cd sysmon && go build      # rb-sysmon  (+ sysmon/rb-sysmon.service)
 ./ems-rpm    rpm/ems-rpm.json          # also accepts flags: -ppr -window -alpha ...
 ./ems-adc    adc/ems-adc.json
 ./ems-gpio   gpio/ems-gpio.json
+./ems-power  power/ems-power.json      # idles if the file is missing or "enabled" is false
 ./rb-sysmon  -config sysmon/rb-sysmon.json -wait 10 -state ""
 ```
 
@@ -99,7 +103,7 @@ The root `Makefile` drives every module (CI runs `make ci` in `.github/workflows
 make test         # unit tests of every module (-race)
 make vet          # go vet, native and linux/arm64
 make fmt-check    # gofmt
-make check-dup    # main/, adc/, gpio/ alert.go + alert_test.go must stay identical
+make check-dup    # main/, adc/, gpio/, power/ alert.go + alert_test.go must stay identical
 make build-arm64  # all daemons for the Pi 5 -> dist/linux-arm64/
 make package      # + dist/rb-ems-<ota/ems.version>-linux-arm64.tgz (bin, systemd, settings)
 make ci           # fmt-check check-dup vet test build-arm64
@@ -108,10 +112,10 @@ make ci           # fmt-check check-dup vet test build-arm64
 Tests are hardware-free (`*_test.go` beside each module). SPI/I2C are replaced by fakes
 of `spi.Conn` / `i2c.Bus` so the real driver functions run unchanged; RB-01 is an
 `httptest` server. Decoder expectations come from the datasheet tables (MAX31855,
-MAX31856, MAX31865, ADS1115), so a change in decoding math or register framing fails a
+MAX31856, MAX31865, ADS1115, INA237, INA238, INA228), so a change in decoding math or register framing fails a
 test — update the test only when the datasheet agrees. `TestShippedConfig` in each
 module checks the JSON config files beside it only use values the driver accepts.
-When you edit `alert.go` or `alert_test.go`, copy the file to all three modules.
+When you edit `alert.go` or `alert_test.go`, copy the file to all four modules.
 
 ## Conventions & constraints
 
@@ -124,7 +128,7 @@ When you edit `alert.go` or `alert_test.go`, copy the file to all three modules.
 
 ## Probe failure alerts (RB-01 `POST /alert`)
 
-`main/`, `adc/` and `gpio/` push an `EVENT_TYPE_EMS_GENERIC_FAILURE` (type `13`) alert to
+`main/`, `adc/`, `gpio/` and `power/` push an `EVENT_TYPE_EMS_GENERIC_FAILURE` (type `13`) alert to
 RB-01 when a probe fails to read `alertAfterFailures` times in a row (bus/CS error, chip
 not responding, thermocouple fault, I2C error, conversion timeout, GPIO line error). The
 alert title is `"<title> probe failure"`. On the first good read the alert is ended with
@@ -134,6 +138,10 @@ lives in `alert.go`, duplicated in each module like `RBEMSPostData`.
 Config fields (top level): `alertAfterFailures` (0 or missing = alerts disabled),
 `alertUrl` (missing = `url` with the path replaced by `/alert`). Per sensor: `title`
 (the name shown in the alert, missing = `name`). `rpm/` and `sysmon/` raise no alerts.
+`power/` raises one alert per chip for chip-level faults (I2C error, wrong chip ID,
+registers reset, `MATHOF`, `MEMSTAT`), titled with the chip's first sensor `title`, and one
+per sensor for an `energy`/`charge` accumulator overflow. Each polling thread has its own
+`RBAlertTracker` (the tracker is not goroutine-safe).
 
 ## Sensor `kind` reference
 
@@ -166,6 +174,23 @@ signed and not clamped at 0), `gain_mv` (6144/4096/2048/1024/512/256),
 **`gpio/`** — `kind: "GPIO"`; fields: `name`, `dev`, `channel` (GPIO line offset). Emits
 `0`/`1`.
 
+**`power/`** — `kind`: `INA237`, `INA238` or `INA228`. Top level: `enabled` (false or
+missing = the daemon idles), `period_ms` (100–5000, default 500), `url`, `alertUrl`,
+`alertAfterFailures`. Per sensor: `name`, `title`, `dev` (i2c bus, `0` or `i2c-0`), `addr`
+(`0x40`–`0x4F`; mind the ADS1115 at `0x48`/`0x49` on the same bus), `measure`
+(`current` A, `bus_voltage` V, `shunt_voltage` mV, `power` W, `die_temp` °C, and on
+INA228 only `energy` Wh and `charge` Ah), `shunt_ohm`, `max_current_a`, `adc_range`
+(0 = ±163.84 mV, 1 = ±40.96 mV), `adc_avg` (1/4/16/64/128/256/512/1024, default 64),
+`r0` (missing = 1), `r0Offset`, `value_type`, `average_level`. Entries with the same
+`dev`+`addr` are one chip polled by one thread and must agree on `kind`, `shunt_ohm`,
+`max_current_a`, `adc_range`, `adc_avg`. Driver, register table and test vectors:
+[docs/power-ina2xx.md](docs/power-ina2xx.md).
+
 **`sysmon/`** — `kind: "executable"`; fields: `name`, `dev` (a shell command whose stdout
 is the value), `value_type` (`int`/`float`/`string`). Used for CPU/GPU temp, PMIC
 voltages, network state, RAM, uptime, etc.
+
+## Not yet verified on hardware
+
+- `power/` INA237 / INA238 / INA228 driver (#22): unit-tested against the datasheet tables
+  only, until the #22 hardware check is recorded.

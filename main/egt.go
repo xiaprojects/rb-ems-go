@@ -38,6 +38,7 @@ import (
 	"fmt"
 	"io/ioutil"
 	"log"
+	"math"
 	"net/http"
 	"os"
 	"sync"
@@ -148,30 +149,111 @@ func decodeMAX31855(raw uint32) (float64, float64, string) {
 }
 
 func readMAX31855(b *SpiBus, manual bool, cs gpio.PinOut) (float64, error) {
+	tc, _, _, err := readMAX31855CJ(b, manual, cs)
+	return tc, err
+}
+
+// readMAX31855CJ also returns the cold-junction (internal) temperature; cjOK is
+// true whenever the chip answered, including thermocouple faults (#21 AC4)
+func readMAX31855CJ(b *SpiBus, manual bool, cs gpio.PinOut) (tc float64, cj float64, cjOK bool, err error) {
 	var buf [4]byte
-	err := b.Do(manual, cs, func() error {
+	err = b.Do(manual, cs, func() error {
 		return b.conn.Tx(nil, buf[:])
 	})
 	if err != nil {
-		return -500, err
+		return -500, 0, false, err
 	}
 
 	raw := binary.BigEndian.Uint32(buf[:])
 	// Check for disconnected/not-connected chip: raw == 0 or all 0xFF (no response)
 	if raw == 0 {
 		err = fmt.Errorf("MAX31855 error: chip not responding (raw: 0x00000000)")
-		return -500, err
+		return -500, 0, false, err
 	}
 	if raw == 0xFFFFFFFF {
 		err = fmt.Errorf("MAX31855 error: no response detected (raw: 0xFFFFFFFF)")
-		return -500, err
+		return -500, 0, false, err
 	}
-	tc, _, status := decodeMAX31855(raw)
+	tc, cj, status := decodeMAX31855(raw)
 	// Log fault status for debugging
 	if status != "OK" {
 		err = fmt.Errorf("MAX31855 fault: %s (raw: 0x%08X)", status, raw)
 	}
-	return tc, err
+	return tc, cj, true, err
+}
+
+/*************** NIST ITS-90 K-type linearization (#21) ****************/
+
+// Coefficients from NIST Monograph 175 (ITS-90), type K thermocouple.
+// Reference functions: temperature (°C) -> EMF (mV)
+var (
+	nistKEmfBelow0 = []float64{ // -270 .. 0 °C
+		0.000000000000e+00, 0.394501280250e-01, 0.236223735980e-04, -0.328589067840e-06,
+		-0.499048287770e-08, -0.675090591730e-10, -0.574103274280e-12, -0.310888728940e-14,
+		-0.104516093650e-16, -0.198892668780e-19, -0.163226974860e-22,
+	}
+	nistKEmfAbove0 = []float64{ // 0 .. 1372 °C, plus the exponential term below
+		-0.176004136860e-01, 0.389212049750e-01, 0.185587700320e-04, -0.994575928740e-07,
+		0.318409457190e-09, -0.560728448890e-12, 0.560750590590e-15, -0.320207200030e-18,
+		0.971511471520e-22, -0.121047212750e-25,
+	}
+	nistKEmfA0, nistKEmfA1, nistKEmfA2 = 0.118597600000e+00, -0.118343200000e-03, 0.126968600000e+03
+)
+
+// Inverse functions: EMF (mV) -> temperature (°C)
+var (
+	nistKTempLow = []float64{ // -5.891 .. 0 mV (-200 .. 0 °C)
+		0.0000000e+00, 2.5173462e+01, -1.1662878e+00, -1.0833638e+00, -8.9773540e-01,
+		-3.7342377e-01, -8.6632643e-02, -1.0450598e-02, -5.1920577e-04,
+	}
+	nistKTempMid = []float64{ // 0 .. 20.644 mV (0 .. 500 °C)
+		0.000000e+00, 2.508355e+01, 7.860106e-02, -2.503131e-01, 8.315270e-02,
+		-1.228034e-02, 9.804036e-04, -4.413030e-05, 1.057734e-06, -1.052755e-08,
+	}
+	nistKTempHigh = []float64{ // 20.644 .. 54.886 mV (500 .. 1372 °C)
+		-1.318058e+02, 4.830222e+01, -1.646031e+00, 5.464731e-02, -9.650715e-04,
+		8.802193e-06, -3.110810e-08,
+	}
+)
+
+const (
+	max31855KSensitivity = 0.041276 // mV/°C, MAX31855 datasheet Table 1, K type
+	nistKEmfMin          = -5.891   // mV, lower limit of the inverse functions
+	nistKEmfMax          = 54.886   // mV, upper limit of the inverse functions
+)
+
+func nistPoly(c []float64, x float64) float64 {
+	s := 0.0
+	for i := len(c) - 1; i >= 0; i-- {
+		s = s*x + c[i]
+	}
+	return s
+}
+
+// nistKEmf returns the type K EMF in mV for a junction at t °C (0 °C reference)
+func nistKEmf(t float64) float64 {
+	if t < 0 {
+		return nistPoly(nistKEmfBelow0, t)
+	}
+	d := t - nistKEmfA2
+	return nistPoly(nistKEmfAbove0, t) + nistKEmfA0*math.Exp(nistKEmfA1*d*d)
+}
+
+// linearizeMAX31855K undoes the chip's linear conversion and applies the NIST
+// type K functions: T = NIST^-1(V_tc + NIST(T_cj)), V_tc = (T_chip - T_cj) * 41.276 µV/°C
+func linearizeMAX31855K(tChip, tCJ float64) (float64, error) {
+	emf := (tChip-tCJ)*max31855KSensitivity + nistKEmf(tCJ)
+	switch {
+	case emf < nistKEmfMin || emf > nistKEmfMax:
+		return -500, fmt.Errorf("MAX31855 NIST: EMF %.3f mV outside %.3f..%.3f mV (chip %.2f °C, cj %.4f °C)",
+			emf, nistKEmfMin, nistKEmfMax, tChip, tCJ)
+	case emf < 0:
+		return nistPoly(nistKTempLow, emf), nil
+	case emf < 20.644:
+		return nistPoly(nistKTempMid, emf), nil
+	default:
+		return nistPoly(nistKTempHigh, emf), nil
+	}
 }
 
 /*************** MAX31856 ****************/
@@ -409,8 +491,16 @@ func ems_egt_cht_sample_spi(configFilename string) {
 			var temp float64
 
 			switch s.Kind {
-			case "MAX31855":
-				temp, err = readMAX31855(b, manual, cs)
+			case "MAX31855", "MAX31855K-NIST":
+				var cj float64
+				var cjOK bool
+				temp, cj, cjOK, err = readMAX31855CJ(b, manual, cs)
+				if cjOK { // chip answered: cold junction is valid even on a thermocouple fault (#21 AC4)
+					payload[s.Name+"_cj"] = float32(cj)
+				}
+				if err == nil && s.Kind == "MAX31855K-NIST" {
+					temp, err = linearizeMAX31855K(temp, cj)
+				}
 
 			case "MAX31865":
 				_, temp, err = readRTDAndCheck(b, manual, cs, 100)

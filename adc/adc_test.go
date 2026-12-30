@@ -44,11 +44,15 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"path/filepath"
 	"strconv"
+	"sync"
 	"testing"
 	"time"
 
 	"periph.io/x/conn/v3/i2c"
+	"periph.io/x/conn/v3/i2c/i2creg"
+	"periph.io/x/conn/v3/physic"
 )
 
 func TestADS1115GainTable(t *testing.T) {
@@ -324,5 +328,238 @@ func TestShippedConfig(t *testing.T) {
 		if s.AverageLevel < 0 {
 			t.Errorf("%s: average_level %d", s.Name, s.AverageLevel)
 		}
+	}
+}
+
+/*************** when the readings are posted (#26) ****************/
+
+// senderBench drives adcSender with a fake clock and a fake RB-01
+type senderBench struct {
+	*adcSender
+	clock time.Time
+	rc    int
+	tried int
+	got   []map[string]float32 // accepted posts
+}
+
+func newSenderBench() *senderBench {
+	b := &senderBench{clock: time.Unix(1000, 0)}
+	b.adcSender = &adcSender{
+		now: func() time.Time { return b.clock },
+		post: func(_ string, p map[string]float32) int {
+			b.tried++
+			if b.rc == 0 {
+				b.got = append(b.got, p)
+			}
+			return b.rc
+		},
+	}
+	return b
+}
+
+// step is one cycle of the daemon, d after the previous one
+func (b *senderBench) step(d time.Duration, p map[string]float32) {
+	b.clock = b.clock.Add(d)
+	b.cycle(p)
+}
+
+// #26 AC1: whatever the length of the cycle (1 s pause + the probes that answer), the gap
+// between two posts of a steady value stays within 3 s
+func TestSteadyReadingsRepeat(t *testing.T) {
+	for cycle := time.Second; cycle < 3*time.Second; cycle += 50 * time.Millisecond {
+		b := newSenderBench()
+		last := b.clock
+		for i := 0; i < 20; i++ {
+			before := len(b.got)
+			b.step(cycle, map[string]float32{"oilpressure": 3.5})
+			if len(b.got) > before {
+				if gap := b.clock.Sub(last); gap > 3*time.Second {
+					t.Errorf("cycle %v: gap %v between posts", cycle, gap)
+				}
+				last = b.clock
+			}
+		}
+		if gap := b.clock.Sub(last); gap > 3*time.Second {
+			t.Errorf("cycle %v: silent for the last %v", cycle, gap)
+		}
+	}
+}
+
+// #26 AC2
+func TestChangedReadingPostedAtOnce(t *testing.T) {
+	b := newSenderBench()
+	b.step(time.Second, map[string]float32{"oilpressure": 3.5})
+	b.step(time.Millisecond, map[string]float32{"oilpressure": 3.5})
+	if len(b.got) != 1 {
+		t.Fatalf("%d posts, want 1: a steady value is not due yet", len(b.got))
+	}
+	b.step(time.Millisecond, map[string]float32{"oilpressure": 3.4})
+	if len(b.got) != 2 || b.got[1]["oilpressure"] != 3.4 {
+		t.Errorf("posts = %v, want the change at once", b.got)
+	}
+}
+
+// #26 AC3
+func TestFailedPostIsRetried(t *testing.T) {
+	b := newSenderBench()
+	b.step(time.Second, map[string]float32{"oilpressure": 3.5})
+	b.rc = 2
+	b.step(time.Millisecond, map[string]float32{"oilpressure": 3.4})
+	b.step(time.Millisecond, map[string]float32{"oilpressure": 3.4})
+	if b.tried != 3 {
+		t.Errorf("%d tries, want 3: a failed post counted as sent", b.tried)
+	}
+	b.rc = 0
+	b.step(time.Millisecond, map[string]float32{"oilpressure": 3.4})
+	if len(b.got) != 2 || b.got[1]["oilpressure"] != 3.4 {
+		t.Errorf("posts = %v, want the value once RB-01 is back", b.got)
+	}
+
+	// A repeat that fails is tried again too
+	b.rc = 2
+	b.step(adcRepeatAfter, map[string]float32{"oilpressure": 3.4})
+	b.rc = 0
+	b.step(time.Millisecond, map[string]float32{"oilpressure": 3.4})
+	if len(b.got) != 3 {
+		t.Errorf("%d posts, want 3: a failed repeat counted as sent", len(b.got))
+	}
+}
+
+// #26 AC4
+func TestNothingRepeatedWithoutReadings(t *testing.T) {
+	b := newSenderBench()
+	b.step(time.Second, map[string]float32{"oilpressure": 3.5})
+	for i := 0; i < 10; i++ {
+		b.step(2*time.Second, map[string]float32{})
+	}
+	for _, p := range b.got[1:] {
+		if len(p) != 0 {
+			t.Errorf("dead probe posted: %v", p)
+		}
+	}
+	if len(b.got) > 2 { // the change from one probe to none is posted once, as before #26
+		t.Errorf("%d posts, want no repeat of an empty payload", len(b.got))
+	}
+}
+
+// fakeBoards is an I2C bus with the two ADS1115 of the shipped config
+type fakeBoards struct {
+	mu     sync.Mutex
+	boards map[uint16]*fakeADS1115
+}
+
+func (f *fakeBoards) String() string                  { return "fake-ems-adc" }
+func (f *fakeBoards) SetSpeed(physic.Frequency) error { return nil }
+func (f *fakeBoards) Close() error                    { return nil }
+func (f *fakeBoards) Tx(addr uint16, w, r []byte) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	b, ok := f.boards[addr]
+	if !ok {
+		return errors.New("i2c: no ACK")
+	}
+	return b.Tx(addr, w, r)
+}
+
+/*
+#26 AC1, AC4, AC5: the real loop, in real time, with the shipped ems-adc.json on a fake bus.
+First every probe is steady, then the 0x49 board (oilpressure) stops answering.
+The loop has no stop: its goroutine lives until the test program ends.
+*/
+func TestShippedConfigRepeats(t *testing.T) {
+	const busNumber = 9926 // not a real bus
+	bus := &fakeBoards{boards: map[uint16]*fakeADS1115{
+		0x48: {addr: 0x48, conv: 1000},
+		0x49: {addr: 0x49, conv: 5000},
+	}}
+	if err := i2creg.Register(bus.String(), nil, busNumber, func() (i2c.BusCloser, error) { return bus, nil }); err != nil {
+		t.Fatal(err)
+	}
+
+	type frame struct {
+		at     time.Time
+		values map[string]float32
+	}
+	frames := make(chan frame, 100)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/setEMS" {
+			return
+		}
+		f := frame{at: time.Now()}
+		if err := json.NewDecoder(r.Body).Decode(&f.values); err != nil {
+			t.Errorf("bad frame: %v", err)
+		}
+		frames <- f
+	}))
+	defer srv.Close()
+
+	raw, err := os.ReadFile("ems-adc.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var cfg map[string]interface{}
+	if err := json.Unmarshal(raw, &cfg); err != nil {
+		t.Fatal(err)
+	}
+	cfg["url"] = srv.URL + "/setEMS"
+	cfg["alertUrl"] = srv.URL + "/alert"
+	cfg["alertAfterFailures"] = 0
+	sensors := cfg["sensors"].([]interface{})
+	for _, s := range sensors {
+		s.(map[string]interface{})["dev"] = strconv.Itoa(busNumber)
+	}
+	raw, _ = json.Marshal(cfg)
+	path := filepath.Join(t.TempDir(), "ems-adc.json")
+	if err := os.WriteFile(path, raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	go ems_adc_sample_i2c(path)
+
+	next := func() frame {
+		t.Helper()
+		select {
+		case f := <-frames:
+			return f
+		case <-time.After(5 * time.Second):
+			t.Fatal("silent for 5 s")
+			return frame{}
+		}
+	}
+
+	first := next()
+	if len(first.values) != len(sensors) {
+		t.Fatalf("first frame %v, want %d values", first.values, len(sensors))
+	}
+	last := first
+	for i := 0; i < 2; i++ {
+		f := next()
+		gap := f.at.Sub(last.at)
+		t.Logf("steady: repeated after %v", gap)
+		if gap > 3*time.Second {
+			t.Errorf("gap %v, want at most 3 s", gap)
+		}
+		if f.values["oilpressure"] != first.values["oilpressure"] || len(f.values) != len(sensors) {
+			t.Errorf("repeat = %v, want %v", f.values, first.values)
+		}
+		last = f
+	}
+
+	bus.mu.Lock()
+	bus.boards[0x49].failTx = true
+	bus.mu.Unlock()
+	for i := 0; i < 3; i++ {
+		f := next()
+		gap := f.at.Sub(last.at)
+		t.Logf("oilpressure dead: posted after %v", gap)
+		if gap > 3*time.Second {
+			t.Errorf("gap %v with a dead probe, want at most 3 s", gap)
+		}
+		if v, ok := f.values["oilpressure"]; ok {
+			t.Errorf("dead oilpressure posted: %v", v)
+		}
+		if len(f.values) != len(sensors)-1 {
+			t.Errorf("frame %v, want the other %d probes", f.values, len(sensors)-1)
+		}
+		last = f
 	}
 }

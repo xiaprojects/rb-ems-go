@@ -51,6 +51,10 @@ Every component follows the same shape:
 3. Dispatch per-sensor on the `kind` field to the matching driver.
 4. Apply linear scaling: `value = raw * r0 + r0Offset` (where present).
 5. Change-detection — only POST when a reading changes (or after a max gap).
+   `rpm/` repeats a steady value every 3 s. `adc/` repeats steady readings 1.5 s after the
+   last successful POST, checked once per cycle, so at most 3 s apart as long as a cycle takes
+   less than 3 s (#26; about 2.3 s with the shipped 7 sensors). A probe that cannot be read is
+   left out, never repeated. `gpio/` and `power/` send changes only.
 6. `http.POST` a JSON map to `url`, the RB-01 `/setEMS` REST API.
 
 Each sensor's `name` becomes the **JSON payload key** sent to RB-01. The POST helper is

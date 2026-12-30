@@ -235,6 +235,52 @@ func readADS1115(bus i2c.Bus, opt ADS1115Opts) (float64, error) {
 	return v, nil
 }
 
+/*
+Steady readings are posted again after this time (#26): RB-01 cannot tell a steady value
+from a stopped daemon.
+
+	The decision is taken once per cycle, so the real gap is a whole number of cycles. A cycle
+	is never shorter than its 1 s pause and takes about 2.3 s with the 7 sensors of
+	ems-adc.json: 1.5 s keeps the gap below 3 s, while 3 s would make it 2 cycles, 4.6 s.
+*/
+const adcRepeatAfter = 1500 * time.Millisecond
+
+// adcSender decides when the readings of a cycle are posted to RB-01
+type adcSender struct {
+	url      string
+	post     func(string, map[string]float32) int
+	now      func() time.Time
+	prev     map[string]float32 // last payload posted with success
+	lastPost time.Time          // when it was posted
+}
+
+/*
+cycle().
+
+	Posts the readings of this cycle when they changed, or when adcRepeatAfter has passed since
+	the last post that worked. A failed post is not recorded, so the next cycle tries again.
+	Only payload is ever posted, never prev: a probe that could not be read stays out.
+	An empty payload is never repeated: RB-01 takes any frame as a sign of a live feed.
+*/
+func (s *adcSender) cycle(payload map[string]float32) {
+	due := len(payload) != len(s.prev)
+	if !due {
+		for k, v := range payload {
+			if pv, ok := s.prev[k]; !ok || pv != v {
+				due = true
+				break
+			}
+		}
+	}
+	if !due && len(payload) > 0 {
+		due = s.now().Sub(s.lastPost) >= adcRepeatAfter
+	}
+	if due && s.post(s.url, payload) == 0 {
+		s.prev = payload
+		s.lastPost = s.now()
+	}
+}
+
 func ems_adc_sample_i2c(configFilename string) {
 	type sensor struct {
 		Name         string  `json:"name"`
@@ -318,7 +364,7 @@ func ems_adc_sample_i2c(configFilename string) {
 
 	alerts := NewRBAlertTracker(configuration.AlertUrl, configuration.Url, configuration.AlertAfterFailures)
 
-	var prevPayload map[string]float32
+	sender := &adcSender{url: configuration.Url, post: RBEMSPostData, now: time.Now}
 	// Low pass filter state per sensor name, kept across cycles and before int truncation
 	filtered := make(map[string]float32)
 	for {
@@ -395,24 +441,7 @@ func ems_adc_sample_i2c(configFilename string) {
 			time.Sleep(50 * time.Millisecond)
 		}
 
-		// Only post if payload has changed
-		payloadChanged := len(payload) != len(prevPayload)
-		if !payloadChanged {
-			for k, v := range payload {
-				if pv, ok := prevPayload[k]; !ok || pv != v {
-					payloadChanged = true
-					break
-				}
-			}
-		}
-
-		if payloadChanged {
-			_ = RBEMSPostData(configuration.Url, payload)
-			prevPayload = make(map[string]float32)
-			for k, v := range payload {
-				prevPayload[k] = v
-			}
-		}
+		sender.cycle(payload)
 		time.Sleep(1 * time.Second)
 	}
 }
